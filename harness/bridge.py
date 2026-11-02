@@ -103,12 +103,13 @@ def _cli_recompile(root: Path) -> str | None:
     except json.JSONDecodeError:
         raise BridgeError(f"unity recompile: unparseable output (exit {r.returncode}): {(r.stderr or r.stdout).strip()[:500]}")
 
-    # Compile errors live in data.errors[] ({raw: "file(line,col): error CS....: msg", file, line, ...});
-    # the top-level errors[] holds CLI-level failures ({code, message}). Seen with Unity 6000.4 + CLI beta.12.
+    # Compile errors live in data.errors[] ({raw: "file(line,col): error CS....: msg", file, line, ...}).
+    # The top-level errors[] is either empty, a copy of them without file/line ({code, message}), or a CLI-level
+    # failure, so it's only used when data has no list. Seen with Unity 6000.4 + CLI beta.12.
     data = env.get("data") or {}
     ok = r.returncode == 0 and env.get("success") is True
-    errors = [e.get("raw") or e.get("message", "") for e in (data.get("errors") or []) + (env.get("errors") or [])]
-    warnings = [w.get("raw") or w.get("message", "") for w in (data.get("warnings") or []) + (env.get("warnings") or [])]
+    errors = [e.get("raw") or e.get("message", "") for e in data.get("errors") or env.get("errors") or []]
+    warnings = [w.get("raw") or w.get("message", "") for w in data.get("warnings") or env.get("warnings") or []]
     lines = [f"compile {'ok' if ok else 'FAILED'} (Unity CLI, exit {r.returncode}): "
              f"{len(errors)} error(s), {len(warnings)} warning(s)"]
     shown = errors + warnings

@@ -213,11 +213,21 @@ def test_cli_compile_errors(root, fake_cli):
         "status": "completed", "failed": True, "compilationFailed": True,
         "errors": [{"type": "compile-error", "raw": ERR["message"], "file": "Assets/P.cs", "line": 3,
                     "column": 5, "code": "CS1002", "message": "; expected"}],
-        "warnings": [{"raw": WARN["message"]}]}})
+        "warnings": [{"raw": WARN["message"]}]},
+        "errors": [{"code": "CS1002", "message": "; expected"}]})  # short copy of data.errors: not counted twice
     assert run_tool(root, "compile", {}).splitlines() == [
         "compile FAILED (Unity CLI, exit 6): 1 error(s), 1 warning(s)",
         ERR["message"],
         WARN["message"],
+    ]
+
+
+def test_cli_level_error_without_compile_data(root, fake_cli):
+    fake_cli(1, {"success": False, "command": "recompile", "data": None,
+                 "errors": [{"code": "TIMEOUT", "message": "recompile timed out"}]})
+    assert run_tool(root, "compile", {}).splitlines() == [
+        "compile FAILED (Unity CLI, exit 1): 1 error(s), 0 warning(s)",
+        "recompile timed out",
     ]
 
 
