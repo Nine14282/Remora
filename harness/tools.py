@@ -5,6 +5,8 @@ import signal
 import subprocess
 from pathlib import Path
 
+from . import bridge
+
 MAX_READ_CHARS = 100_000
 MAX_LIST_ENTRIES = 500
 MAX_GREP_MATCHES = 200
@@ -135,6 +137,10 @@ TOOLS = {
              "Replace the exact text old with new in a file. old must appear exactly once."),
     "bash": (bash, {"command": str}, True,
              f"Run a shell command in the project root (non-interactive, {BASH_TIMEOUT}s timeout). Returns exit code + output."),
+    "compile": (bridge.compile_scripts, {}, False,
+                "Make the open Unity Editor import changes and recompile scripts. Returns compiler errors/warnings."),
+    "console": (bridge.read_console, {}, False,
+                f"Last {bridge.CONSOLE_COUNT} Unity console entries (since the last script reload)."),
 }
 
 
@@ -168,5 +174,5 @@ def run_tool(root: Path, name, args, approve=None) -> str:
             return "denied by user" + (f": {feedback}" if feedback else "")
     try:
         return fn(root, **args)
-    except (ToolError, OSError, UnicodeDecodeError) as e:
+    except (ToolError, bridge.BridgeError, OSError, UnicodeDecodeError) as e:
         return f"error: {e}"

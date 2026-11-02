@@ -21,6 +21,7 @@ Rules:
 - Paths are relative to the project root. You cannot access anything outside it.
 - Read a file before changing it. To change an existing file, prefer edit over write_file (write_file replaces the whole file).
 - Use read_file / list_dir / grep to look around instead of bash; bash is for running things.
+- After changing C# scripts, run compile and fix any errors before finishing. Use console to see runtime logs.
 - If a tool returns "error: ...", fix the call or choose another approach.
 - Actions marked [needs user approval] may come back "denied by user". Never retry the same action unchanged.
   If the user gave feedback, follow it. If not, try another approach or stop with a final action explaining why.
