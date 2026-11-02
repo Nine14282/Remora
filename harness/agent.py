@@ -28,6 +28,14 @@ Rules:
 """
 
 APPROVAL_PREVIEW_LINES = 40
+# `usage` keys from `claude -p --output-format json`, summed over the run
+USAGE_KEYS = {"input_tokens": "input", "cache_creation_input_tokens": "cache write",
+              "cache_read_input_tokens": "cache read", "output_tokens": "output"}
+
+
+def format_usage(calls: int, totals: dict) -> str:
+    parts = ", ".join(f"{label} {totals[k]:,}" for k, label in USAGE_KEYS.items())
+    return f"[usage] {calls} model call(s): {parts} (total {sum(totals.values()):,} tokens)"
 
 
 def ask_user(name: str, args: dict) -> tuple[bool, str]:
@@ -67,22 +75,30 @@ def run(task: str, root: Path, model: str = "sonnet", max_turns: int = 20, call=
 
     transcript = [{"role": "user", "content": task}]
     log(type="task", task=task, model=model)
-    for turn in range(1, max_turns + 1):
-        action, usage = call(render(transcript), system, model=model, cwd=str(root))
-        transcript.append({"role": "assistant", "content": json.dumps(action)})
-        log(type="action", turn=turn, action=action, usage=usage)
+    totals, calls = dict.fromkeys(USAGE_KEYS, 0), 0
+    try:
+        for turn in range(1, max_turns + 1):
+            action, usage = call(render(transcript), system, model=model, cwd=str(root))
+            calls += 1
+            for k in totals:
+                totals[k] += usage.get(k) or 0
+            transcript.append({"role": "assistant", "content": json.dumps(action)})
+            log(type="action", turn=turn, action=action, usage=usage)
 
-        kind = action.get("action")
-        if kind == "final":
-            return action.get("text", "")
-        if kind == "tool":
-            name, args = action.get("tool"), action.get("args", {})
-            print(f"[{turn}] {name} {json.dumps(args)[:120]}", file=sys.stderr)
-            result = run_tool(root, name, args, approve=approve)
-        else:
-            result = 'error: "action" must be "tool" or "final"'
-        print(f"    -> {result[:200]!r}", file=sys.stderr)
-        transcript.append({"role": "tool_result", "content": result})
-        log(type="result", turn=turn, result=result)
+            kind = action.get("action")
+            if kind == "final":
+                return action.get("text", "")
+            if kind == "tool":
+                name, args = action.get("tool"), action.get("args", {})
+                print(f"[{turn}] {name} {json.dumps(args)[:120]}", file=sys.stderr)
+                result = run_tool(root, name, args, approve=approve)
+            else:
+                result = 'error: "action" must be "tool" or "final"'
+            print(f"    -> {result[:200]!r}", file=sys.stderr)
+            transcript.append({"role": "tool_result", "content": result})
+            log(type="result", turn=turn, result=result)
 
-    return f"stopped: hit the {max_turns}-turn cap"
+        return f"stopped: hit the {max_turns}-turn cap"
+    finally:  # also on ModelError / Ctrl-C, so a failed run still shows what it used
+        log(type="usage_total", calls=calls, **totals)
+        print(format_usage(calls, totals), file=sys.stderr)
