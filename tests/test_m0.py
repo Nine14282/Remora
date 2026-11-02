@@ -6,6 +6,8 @@ from pathlib import Path
 from harness.agent import run
 from harness.tools import ToolError, run_tool, safe_path
 
+YES = lambda name, args: (True, "")
+
 
 class SafePathTest(unittest.TestCase):
     def setUp(self):
@@ -39,7 +41,7 @@ class RunToolTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_write_read_list(self):
-        self.assertIn("wrote", run_tool(self.root, "write_file", {"path": "a/b.txt", "content": "hi"}))
+        self.assertIn("wrote", run_tool(self.root, "write_file", {"path": "a/b.txt", "content": "hi"}, approve=YES))
         self.assertEqual(run_tool(self.root, "read_file", {"path": "a/b.txt"}), "hi")
         self.assertEqual(run_tool(self.root, "list_dir", {"path": "."}), "a/")
 
@@ -80,7 +82,7 @@ class LoopTest(unittest.TestCase):
             {"action": "tool", "tool": "write_file", "args": {"path": "hello.txt", "content": "hi"}},
             {"action": "final", "text": "done"},
         ])
-        self.assertEqual(run("make hello", self.root, call=call), "done")
+        self.assertEqual(run("make hello", self.root, call=call, approve=YES), "done")
         self.assertEqual((self.root / "hello.txt").read_text(), "hi")
         self.assertIn("<tool_result>\nwrote 2 chars", prompts[1])  # result fed back to model
         self.assertTrue(list((self.root / ".harness/logs").glob("*.jsonl")))

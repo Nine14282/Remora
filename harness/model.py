@@ -2,15 +2,22 @@
 import json
 import subprocess
 
+from .tools import TOOLS
+
+# Top level must be a plain object: with a top-level oneOf the CLI silently returns no structured_output.
 ACTION_SCHEMA = {
     "type": "object",
     "properties": {
         "action": {"enum": ["tool", "final"]},
-        "tool": {"type": "string"},
+        "tool": {"enum": list(TOOLS)},  # also tells the model these names are values, not callable tools
         "args": {"type": "object"},
         "text": {"type": "string"},
     },
     "required": ["action"],
+    "additionalProperties": False,
+    "if": {"properties": {"action": {"const": "tool"}}},
+    "then": {"required": ["tool", "args"]},
+    "else": {"required": ["text"]},
 }
 
 
