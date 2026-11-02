@@ -1,0 +1,7 @@
+{
+  "name": "com.maybesomeharness.bridge",
+  "version": "0.1.0",
+  "displayName": "MaybeSomeHarness Bridge",
+  "description": "Localhost bridge that lets the MaybeSomeHarness CLI agent compile scripts and read the Unity console.",
+  "unity": "2021.3"
+}

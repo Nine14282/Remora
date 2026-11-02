@@ -1,0 +1,10 @@
+{
+    "name": "MaybeSomeHarness.Bridge.Editor",
+    "rootNamespace": "MaybeSomeHarness.Bridge",
+    "references": [],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "autoReferenced": false
+}
