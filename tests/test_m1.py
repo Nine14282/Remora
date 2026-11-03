@@ -1,4 +1,5 @@
 import os
+import sys
 import time
 
 import pytest
@@ -82,6 +83,33 @@ def test_bash_timeout_kills_background_children(root, yes, monkeypatch):
 
 
 # ---------- approval ----------
+
+def test_approve_all_runs_every_gated_tool_without_asking(root):
+    from harness.agent import approve_all
+    assert run_tool(root, "write_file", {"path": "a.txt", "content": "x"}, approve=approve_all).startswith("wrote")
+    assert run_tool(root, "edit", {"path": "a.txt", "old": "x", "new": "y"}, approve=approve_all) == "edited a.txt"
+    assert run_tool(root, "bash", {"command": "echo hi"}, approve=approve_all) == "exit code 0\nhi\n"
+    # bypassing approvals does not lift the project-root confinement
+    assert "outside the project root" in run_tool(root, "write_file", {"path": "../x.txt", "content": "x"}, approve=approve_all)
+
+
+def run_cli(monkeypatch, *argv):
+    """Run harness.__main__.main() with a fake run(); returns the kwargs it was called with."""
+    import harness.__main__ as cli
+    seen = {}
+    monkeypatch.setattr(cli, "run", lambda task, project, **kw: seen.update(kw) or "done")
+    monkeypatch.setattr(sys, "argv", ["harness", "task", *argv])
+    cli.main()
+    return seen
+
+
+def test_cli_asks_by_default_and_bypass_flag_skips_asking(monkeypatch, root, capsys):
+    from harness.agent import approve_all, ask_user
+    assert run_cli(monkeypatch, "--project", str(root))["approve"] is ask_user
+    assert "bypass-permissions" not in capsys.readouterr().err
+    assert run_cli(monkeypatch, "--project", str(root), "--bypass-permissions")["approve"] is approve_all
+    assert "[bypass-permissions] every action runs without asking" in capsys.readouterr().err
+
 
 def test_denied_does_not_run(root):
     seen = []

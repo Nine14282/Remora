@@ -35,10 +35,12 @@ Rules:
 APPROVAL_PREVIEW_LINES = 40
 # Transcript size control. The transcript is re-sent on every call and only the system prompt is cached (see PLAN.md M5),
 # so what stays in it costs tokens on every later turn.
-KEEP_RECENT = 6  # newest transcript entries (3 turns) sent in full
-OLD_RESULT_CHARS = 400  # older tool results are cut to this
+# 400-char old results with a 3-turn window made a real run re-read the same files every 4th turn (PLAN.md M5), hence the
+# larger window and cut length below.
+KEEP_RECENT = 12  # newest transcript entries (6 turns) sent in full
+OLD_RESULT_CHARS = 1500  # older tool results are cut to this
 OLD_ARG_CHARS = 200  # older action args (file contents, edit text) are cut to this
-MAX_TRANSCRIPT_CHARS = 40_000  # ~10k tokens; past this the oldest turns become one-line notes
+MAX_TRANSCRIPT_CHARS = 60_000  # ~15k tokens; past this the oldest turns become one-line notes
 MAX_NOTES = 60
 NOTE_ARG_CHARS = 50
 NOTE_CHARS = 240
@@ -70,6 +72,11 @@ def ask_user(name: str, args: dict) -> tuple[bool, str]:
     if answer.lower() in ("y", "yes"):
         return True, ""
     return False, "" if answer.lower() in ("", "n", "no") else answer
+
+
+def approve_all(name: str, args: dict) -> tuple[bool, str]:
+    """Approval callback for --bypass-permissions: nothing is ever asked. Paths still go through safe_path()."""
+    return True, ""
 
 
 def newest_image(transcript: list[dict]) -> int | None:
@@ -150,7 +157,7 @@ def pick_model(model: str, fast_model: str | None, turn: int, last_result: str) 
     return fast_model
 
 
-def run(task: str, root: Path, model: str = "sonnet", max_turns: int = 20, call=call_claude, approve=ask_user,
+def run(task: str, root: Path, model: str = "sonnet", max_turns: int = 40, call=call_claude, approve=ask_user,
         compiler=bridge.compile_scripts, fast_model: str | None = None) -> str:
     root = root.resolve()
     auto_compile, failed_compiles = True, 0

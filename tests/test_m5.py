@@ -28,8 +28,18 @@ def test_recent_entries_and_task_stay_in_full_older_ones_are_cut():
     assert t[-1]["content"] in out and t[-2]["content"] in out  # newest turn: full
     assert t[1]["content"] not in out and t[2]["content"] not in out  # turn 1: cut
     assert "RESULT1 " in out and "chars cut" in out
-    assert out.count("c" * 3000) == 3  # the 3 recent actions keep their full content
-    assert out.count("c" * 200 + "[... 2800 chars cut") == 7  # the 7 older ones are cut to OLD_ARG_CHARS
+    recent = agent.KEEP_RECENT // 2  # turns kept in full
+    assert out.count("c" * 3000) == recent  # the recent actions keep their full content
+    assert out.count("c" * 200 + "[... 2800 chars cut") == 10 - recent  # the older ones are cut to OLD_ARG_CHARS
+
+
+def test_a_result_stays_in_full_for_at_least_five_turns():
+    # A real run re-read files exactly 4 turns after reading them, when the result had just been cut to 400 chars.
+    t = fake_transcript(6, result_chars=3000, arg_chars=10)
+    out = render(t)
+    for turn_entry in t[1:]:  # even turn 1 (5 turns older than the newest) is still in full
+        assert turn_entry["content"] in out
+    assert agent.OLD_RESULT_CHARS >= 1500
 
 
 def test_small_transcript_is_unchanged():
