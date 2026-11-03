@@ -7,8 +7,8 @@ from .model import ModelError
 
 
 def main():
-    p = argparse.ArgumentParser(prog="harness", description="Unity 2D agent harness")
-    p.add_argument("task")
+    p = argparse.ArgumentParser(prog="goong", description="Goong: Unity 2D agent harness")
+    p.add_argument("task", nargs="?", help="run this one task and exit; omit to start the interactive UI")
     p.add_argument("--project", type=Path, default=Path("."), help="target project root")
     p.add_argument("--model", default="sonnet", choices=["haiku", "sonnet", "opus"])
     p.add_argument("--max-turns", type=int, default=40)
@@ -23,6 +23,10 @@ def main():
         sys.exit(f"not a directory: {a.project}")
     if a.bypass_permissions:
         print("[bypass-permissions] every action runs without asking, bash included", file=sys.stderr)
+    if a.task is None:
+        from .ui import repl  # lazy: one-shot runs and tests don't load rich / prompt_toolkit
+        repl(a.project, bypass=a.bypass_permissions, model=a.model, max_turns=a.max_turns, fast_model=a.fast_model)
+        return
     try:
         print(run(a.task, a.project, model=a.model, max_turns=a.max_turns, fast_model=a.fast_model,
                   approve=approve_all if a.bypass_permissions else ask_user))
