@@ -1,0 +1,9 @@
+time,harness,task,model,fast_model,passed,failed_checks,stop,calls,tokens,max_prompt_chars,seconds
+2026-11-03 20:59,3a9de04,player_move,haiku,,1,,final,2,7912,1473,24
+2026-11-03 20:59,3a9de04,coin_pickup,haiku,,1,,final,2,10913,695,22
+2026-11-03 21:00,3a9de04,score_ui,haiku,,1,,final,2,11380,973,23
+2026-11-03 21:01,3a9de04,enemy_patrol,haiku,,1,,final,2,7626,1308,21
+2026-11-03 21:02,3a9de04,scene_reset,haiku,,1,,final,2,11178,882,22
+2026-11-03 21:02,3a9de04,fix_compile,haiku,,1,,final,3,14869,796,27
+2026-11-03 21:06,3a9de04,extend_existing,haiku,,1,,final,3,12971,2266,29
+2026-11-03 21:08,3a9de04,health_damage,haiku,,1,,final,4,17444,2440,70
