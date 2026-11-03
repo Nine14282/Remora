@@ -1,4 +1,5 @@
 """Tools the model can call. Every path is confined to the project root."""
+import json
 import os
 import re
 import signal
@@ -7,7 +8,8 @@ from pathlib import Path
 
 from . import bridge
 
-MAX_READ_CHARS = 100_000
+MAX_READ_CHARS = 30_000  # ~8-10k tokens; long-line files (embedded data) otherwise blow up the transcript
+MAX_READ_LINES = 400
 MAX_LIST_ENTRIES = 500
 MAX_GREP_MATCHES = 200
 MAX_GREP_FILE_BYTES = 2_000_000
@@ -30,13 +32,20 @@ def safe_path(root: Path, p: str) -> Path:
     return full
 
 
-def read_file(root: Path, path: str) -> str:
+def read_file(root: Path, path: str, start_line: int = 1) -> str:
     f = safe_path(root, path)
     if not f.is_file():
         raise ToolError(f"not a file: {path}")
-    text = f.read_text(encoding="utf-8", errors="replace")
+    lines = f.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+    if start_line < 1 or start_line > max(len(lines), 1):
+        raise ToolError(f"start_line must be 1..{max(len(lines), 1)} ({path} has {len(lines)} lines)")
+    chunk = lines[start_line - 1:start_line - 1 + MAX_READ_LINES]
+    text = "".join(chunk)
+    end = start_line - 1 + len(chunk)
     if len(text) > MAX_READ_CHARS:
-        return text[:MAX_READ_CHARS] + f"\n[truncated: file is {len(text)} chars, showed first {MAX_READ_CHARS}]"
+        return text[:MAX_READ_CHARS] + f"\n[truncated: showed first {MAX_READ_CHARS} chars of lines {start_line}-{end}; lines are very long]"
+    if end < len(lines):
+        text += f"\n[lines {start_line}-{end} of {len(lines)}; read_file with start_line {end + 1} for more]"
     return text
 
 
@@ -86,7 +95,9 @@ def grep(root: Path, pattern: str, path: str) -> str:
     files = [base] if base.is_file() else []
     if base.is_dir():
         for dirpath, dirnames, filenames in os.walk(base):  # does not follow dir symlinks
-            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+            # Build*/ only at the root: Unity build output lives there, and Assets/.../Building/ is real code.
+            at_root = Path(dirpath) == root
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not (at_root and d.startswith("Build")))
             files += [Path(dirpath, n) for n in sorted(filenames)]
     elif not files:
         raise ToolError(f"no such file or directory: {path}")
@@ -116,19 +127,21 @@ def bash(root: Path, command: str) -> str:
     )
     try:
         out, _ = p.communicate(timeout=BASH_TIMEOUT)
+        head = f"exit code {p.returncode}"
     except subprocess.TimeoutExpired:
         os.killpg(p.pid, signal.SIGKILL)
-        p.communicate()
-        raise ToolError(f"command timed out after {BASH_TIMEOUT}s and was killed")
+        out, _ = p.communicate()  # returns everything read so far, so the model sees how far it got
+        head = f"error: command timed out after {BASH_TIMEOUT}s and was killed. Output so far:"
     if len(out) > MAX_BASH_OUTPUT:  # keep head and tail: errors are usually at the end
         half = MAX_BASH_OUTPUT // 2
         out = out[:half] + f"\n[... {len(out) - MAX_BASH_OUTPUT} chars cut ...]\n" + out[-half:]
-    return f"exit code {p.returncode}\n{out}"
+    return f"{head}\n{out}"
 
 
 # name -> (function, {arg: type}, needs user approval, description shown to the model)
 TOOLS = {
-    "read_file": (read_file, {"path": str}, False, "Read a UTF-8 text file."),
+    "read_file": (read_file, {"path": str, "start_line": (int, 1)}, False,
+                  f"Read a UTF-8 text file: at most {MAX_READ_LINES} lines per call, from start_line (default 1). A longer file ends with a note giving the next start_line."),
     "list_dir": (list_dir, {"path": str}, False, "List a directory (use \".\" for the project root). Dirs end with /."),
     "grep": (grep, {"pattern": str, "path": str}, False,
              "Search file contents with a Python regex under path (file or dir, \".\" for all). Returns path:line: text."),
@@ -141,13 +154,37 @@ TOOLS = {
                 "Make the open Unity Editor import changes and recompile scripts. Returns compiler errors/warnings."),
     "console": (bridge.read_console, {}, False,
                 f"Last {bridge.CONSOLE_COUNT} Unity console entries (since the last script reload)."),
+    "list_hierarchy": (bridge.list_hierarchy, {}, False,
+                       "List the open scene: one GameObject per line, indented by depth, with its components and local "
+                       "position. A GameObject's path is its parents' names and its own name joined by / (e.g. Player/Body)."),
+    "find_assets": (bridge.find_assets, {"filter": str}, False,
+                    "Find assets with Unity's search syntax, e.g. \"Square t:Sprite\" or \"t:Prefab Enemy\". Returns asset "
+                    "paths (Packages/ included) to use as set_property values."),
+    "create_gameobject": (bridge.create_gameobject, {"name": str, "parent": str}, True,
+                          "Create an empty GameObject at local position 0,0,0. parent is a GameObject path, or \"\" for the scene root."),
+    "add_component": (bridge.add_component, {"path": str, "component": str}, True,
+                      "Add a component by type name, e.g. SpriteRenderer, BoxCollider2D, Rigidbody2D, or a compiled script's class name."),
+    "set_property": (bridge.set_property, {"path": str, "component": str, "property": str, "value": str}, True,
+                     "Set a serialized property. property is the serialized name, e.g. Transform: m_LocalPosition, m_LocalScale, "
+                     "m_LocalRotation (euler x,y,z); SpriteRenderer: m_Sprite, m_Color. A wrong name returns the valid ones. "
+                     "value is always a string: \"5\", \"1.5\", \"true\", \"x,y,z\", a color (\"red\", \"#FF0000\" or \"r,g,b,a\" in 0-1), "
+                     "an enum name, or an asset path from find_assets for a reference."),
+    "screenshot": (bridge.screenshot, {"play_seconds": int}, False,
+                   "Render the main camera and show you the image. play_seconds 0: the scene as it is now. "
+                   f"1-{bridge.MAX_PLAY_SECONDS}: enter Play mode, wait that long, capture, leave Play mode "
+                   "(also returns what the console logged)."),
 }
+
+
+def _arg(t) -> tuple[type, bool, object]:
+    """A spec value is a type (required arg) or (type, default) (optional arg). Returns (type, required, default)."""
+    return (t, True, None) if not isinstance(t, tuple) else (t[0], False, t[1])
 
 
 def tool_docs() -> str:
     # Shown as StructuredOutput payloads, not name(args): call syntax makes the model try to call them natively.
     return "\n".join(
-        f'- "tool": "{name}", "args": {{{", ".join(f"{a!r}: <{t.__name__}>" for a, t in spec.items())}}}'.replace("'", '"')
+        f'- "tool": "{name}", "args": {{{", ".join(f"{json.dumps(a)}: <{_arg(t)[0].__name__}{'' if _arg(t)[1] else ', optional'}>" for a, t in spec.items())}}}'
         + f"\n  {desc}{' [needs user approval]' if ask else ''}"
         for name, (_, spec, ask, desc) in TOOLS.items()
     )
@@ -158,21 +195,23 @@ def run_tool(root: Path, name, args, approve=None) -> str:
 
     approve(name, args) -> (ok, feedback) is asked before any tool that changes things.
     """
-    if name not in TOOLS:
+    if not isinstance(name, str) or name not in TOOLS:  # a list/dict name would raise TypeError on lookup
         return f"error: unknown tool {name!r}. Available: {', '.join(TOOLS)}"
     fn, spec, needs_approval, _ = TOOLS[name]
     if not isinstance(args, dict):
         return "error: args must be an object"
-    missing = [a for a in spec if a not in args]
+    types = {a: _arg(t) for a, t in spec.items()}
+    missing = [a for a, (_, required, _) in types.items() if required and a not in args]
     extra = [a for a in args if a not in spec]
-    wrong = [a for a, t in spec.items() if a in args and not isinstance(args[a], t)]
+    wrong = [a for a, (t, _, _) in types.items() if a in args and not isinstance(args[a], t)]
     if missing or extra or wrong:
         return f"error: bad args for {name}: missing={missing} unexpected={extra} wrong_type={wrong}"
+    args = {**{a: default for a, (_, required, default) in types.items() if not required}, **args}
     if needs_approval:
         ok, feedback = approve(name, args) if approve else (False, "")
         if not ok:
             return "denied by user" + (f": {feedback}" if feedback else "")
     try:
         return fn(root, **args)
-    except (ToolError, bridge.BridgeError, OSError, UnicodeDecodeError) as e:
+    except (ToolError, bridge.BridgeError, OSError, ValueError) as e:  # ValueError covers UnicodeDecodeError and null bytes in paths
         return f"error: {e}"
