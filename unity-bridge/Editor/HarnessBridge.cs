@@ -24,6 +24,8 @@ using System.Text;
 using System.Threading;
 using UnityEditor;
 using UnityEditor.Compilation;
+using UnityEditor.SceneManagement;
+using UnityEditorInternal;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -217,14 +219,43 @@ namespace MaybeSomeHarness.Bridge
                 case "set_property":
                 {
                     RefuseInPlayMode();
-                    var comp = FindComponent(FindByPath(req.path), req.component);
-                    var so = new SerializedObject(comp);
+                    var go = FindByPath(req.path);
+                    // "GameObject" addresses the object itself: m_Name, m_TagString, m_Layer, m_IsActive
+                    UnityEngine.Object target = req.component == "GameObject" ? (UnityEngine.Object)go : FindComponent(go, req.component);
+                    var so = new SerializedObject(target);
                     var prop = so.FindProperty(req.property ?? "");
                     if (prop == null)
-                        throw new BridgeException(comp.GetType().Name + " has no property '" + req.property + "'. Its properties: " + string.Join(", ", VisibleProperties(so)));
+                        throw new BridgeException(target.GetType().Name + " has no property '" + req.property + "'. Its properties: " + string.Join(", ", VisibleProperties(so)));
                     SetValue(prop, req.value ?? "");
                     so.ApplyModifiedProperties(); // records Undo and marks the scene dirty
-                    return Text("set " + req.path + " " + comp.GetType().Name + "." + req.property + " = " + req.value);
+                    return Text("set " + req.path + " " + target.GetType().Name + "." + req.property + " = " + req.value);
+                }
+
+                case "delete_gameobject":
+                {
+                    RefuseInPlayMode();
+                    var go = FindByPath(req.path);
+                    int below = go.GetComponentsInChildren<Transform>(true).Length - 1;
+                    string path = PathOf(go.transform);
+                    Undo.DestroyObjectImmediate(go); // undoable
+                    return Text("deleted " + path + (below > 0 ? " and its " + below + " child object(s)" : ""));
+                }
+
+                case "save_scene":
+                {
+                    RefuseInPlayMode();
+                    var scene = SceneManager.GetActiveScene();
+                    string target = string.IsNullOrEmpty(req.path) ? scene.path : req.path;
+                    if (string.IsNullOrEmpty(target))
+                        throw new BridgeException("the scene is untitled: pass a path, e.g. Assets/Scenes/Main.unity");
+                    if (!target.StartsWith("Assets/") || !target.EndsWith(".unity") || target.Contains(".."))
+                        throw new BridgeException("path must be under Assets/ and end in .unity");
+                    if (File.Exists(target) && target != scene.path)
+                        throw new BridgeException(target + " already exists and is a different scene; pick another path");
+                    Directory.CreateDirectory(Path.GetDirectoryName(target));
+                    if (!EditorSceneManager.SaveScene(scene, target))
+                        throw new BridgeException("Unity could not save the scene to " + target);
+                    return Text("saved " + target);
                 }
 
                 case "find_assets":
@@ -331,7 +362,10 @@ namespace MaybeSomeHarness.Bridge
                 if (lines > MaxHierarchyLines) return;
                 var comps = t.GetComponents<Component>().Select(c => c == null ? "Missing script" : c.GetType().Name);
                 sb.Append(' ', depth * 2).Append(t.name).Append(" [").Append(string.Join(", ", comps)).Append("] pos ")
-                  .Append(t.localPosition.ToString()).AppendLine(t.gameObject.activeSelf ? "" : " (inactive)");
+                  .Append(t.localPosition.ToString())
+                  .Append(t.gameObject.CompareTag("Untagged") ? "" : " tag " + t.gameObject.tag)
+                  .Append(t.gameObject.layer == 0 ? "" : " layer " + LayerMask.LayerToName(t.gameObject.layer))
+                  .AppendLine(t.gameObject.activeSelf ? "" : " (inactive)");
                 foreach (Transform child in t) Walk(child, depth + 1);
             }
             for (int i = 0; i < SceneManager.sceneCount; i++)
@@ -376,10 +410,14 @@ namespace MaybeSomeHarness.Bridge
             {
                 switch (p.propertyType)
                 {
-                    case SerializedPropertyType.Integer: p.longValue = long.Parse(v, Inv); break;
+                    case SerializedPropertyType.Integer: p.longValue = p.propertyPath == "m_Layer" ? ParseLayer(v) : long.Parse(v, Inv); break;
                     case SerializedPropertyType.Float: p.doubleValue = double.Parse(v, Inv); break;
                     case SerializedPropertyType.Boolean: p.boolValue = bool.Parse(v); break;
-                    case SerializedPropertyType.String: p.stringValue = v; break;
+                    case SerializedPropertyType.String:
+                        if (p.propertyPath == "m_TagString" && !InternalEditorUtility.tags.Contains(v))
+                            throw new BridgeException("no tag '" + v + "'. Tags: " + string.Join(", ", InternalEditorUtility.tags));
+                        p.stringValue = v;
+                        break;
                     case SerializedPropertyType.Enum:
                         int idx = Array.IndexOf(p.enumNames, v);
                         if (idx < 0) idx = Array.IndexOf(p.enumDisplayNames, v);
@@ -400,6 +438,14 @@ namespace MaybeSomeHarness.Bridge
             catch (OverflowException) { throw new BridgeException("'" + v + "' is out of range for " + p.propertyType); }
         }
 
+        static long ParseLayer(string v)
+        {
+            if (long.TryParse(v, NumberStyles.Integer, Inv, out var n)) return n;
+            int layer = LayerMask.NameToLayer(v);
+            if (layer < 0) throw new BridgeException("no layer '" + v + "'");
+            return layer;
+        }
+
         static float[] Floats(string v, int n)
         {
             var parts = v.Trim('(', ')', ' ').Split(',');
@@ -414,11 +460,28 @@ namespace MaybeSomeHarness.Bridge
             return new Color(f[0], f[1], f[2], f[3]);
         }
 
-        // ponytail: asset references only (by path). Referencing scene objects needs a path lookup here too.
+        // value: an asset path, "scene:<GameObject path>" for an object in the open scene, or ""/"null" to clear.
         static void SetReference(SerializedProperty p, string v)
         {
             if (v == "" || v == "null") { p.objectReferenceValue = null; return; }
             string type = p.type.StartsWith("PPtr<") ? p.type.Substring(5, p.type.Length - 6).TrimStart('$') : "";
+            if (v.StartsWith("scene:"))
+            {
+                var go = FindByPath(v.Substring("scene:".Length));
+                UnityEngine.Object obj;
+                if (type == "GameObject") obj = go;
+                else
+                {
+                    Type componentType;
+                    try { componentType = FindComponentType(type); }
+                    catch (BridgeException) { throw new BridgeException(p.propertyPath + " holds a " + type + ", which a scene object can't fill (use an asset path from find_assets)"); }
+                    obj = go.GetComponent(componentType);
+                }
+                if (obj == null) throw new BridgeException(go.name + " has no " + type + " component");
+                p.objectReferenceValue = obj;
+                if (p.objectReferenceValue != obj) throw new BridgeException(p.propertyPath + " can't hold a " + type);
+                return;
+            }
             var assets = AssetDatabase.LoadAllAssetsAtPath(v).Where(a => a != null).ToList();
             if (assets.Count == 0) throw new BridgeException("no asset at '" + v + "' (find paths with find_assets)");
             var pick = assets.FirstOrDefault(a => a.GetType().Name == type) ?? AssetDatabase.LoadMainAssetAtPath(v);
