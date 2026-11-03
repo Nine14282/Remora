@@ -47,8 +47,11 @@ def test_edit_errors(root, yes, args, expect):
 def test_grep_finds_and_skips(root):
     put(root, "Assets/Player.cs", "class Player {\n  float speed;\n}\n")
     put(root, "Library/cache.cs", "float speed;\n")  # Unity build dir: skipped
+    put(root, "BuildWin64/out.cs", "float speed;\n")  # Build*/ at the root: skipped
+    put(root, "Assets/Building/Wall.cs", "float hp;\n")  # Build* below the root is code: searched
     (root / "Assets/img.png").write_bytes(b"\x89PNG\x00speed")  # binary: skipped
-    assert run_tool(root, "grep", {"pattern": r"float \w+", "path": "."}) == "Assets/Player.cs:2:   float speed;"
+    assert run_tool(root, "grep", {"pattern": r"float \w+", "path": "."}) == (
+        "Assets/Player.cs:2:   float speed;\nAssets/Building/Wall.cs:1: float hp;")
     assert run_tool(root, "grep", {"pattern": "class", "path": "Assets/Player.cs"}) == "Assets/Player.cs:1: class Player {"
     assert run_tool(root, "grep", {"pattern": "zzz", "path": "."}) == "(no matches)"
 
@@ -73,9 +76,9 @@ def test_bash_output_exit_code_and_cwd(root, yes):
 def test_bash_timeout_kills_background_children(root, yes, monkeypatch):
     monkeypatch.setattr(tools, "BASH_TIMEOUT", 1)
     start = time.monotonic()
-    r = run_tool(root, "bash", {"command": "sleep 30 & sleep 30"}, approve=yes)
+    r = run_tool(root, "bash", {"command": "echo started; sleep 30 & sleep 30"}, approve=yes)
     assert time.monotonic() - start < 10
-    assert "timed out" in r
+    assert r.startswith("error: command timed out") and "started" in r  # partial output kept
 
 
 # ---------- approval ----------

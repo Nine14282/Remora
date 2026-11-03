@@ -83,16 +83,6 @@ WARN = {"type": "warning", "file": "Assets/P.cs", "line": 2, "column": 1,
         "message": "Assets/P.cs(2,1): warning CS0168: unused variable"}
 
 
-@pytest.fixture(autouse=True)
-def fast_bridge(monkeypatch):
-    """Shrink waits and never call a real `unity` CLI installed on this machine."""
-    monkeypatch.setattr(bridge, "CONNECT_WAIT", 1.0)
-    monkeypatch.setattr(bridge, "RELOAD_WAIT", 5.0)
-    monkeypatch.setattr(bridge, "COMPILE_WAIT", 3.0)
-    monkeypatch.setattr(bridge, "POLL", 0.05)
-    monkeypatch.setattr(bridge, "UNITY_CLI", "no-such-unity-cli")
-
-
 @pytest.fixture
 def unity(root):
     """Factory: start a FakeUnity for `root`; every one started is closed after the test."""
@@ -175,7 +165,7 @@ def test_bridge_tools_need_no_approval_and_no_args(root, unity):
     assert "bad args" in run_tool(root, "console", {"count": 5})
 
 
-# ---------- Unity CLI: default compile backend; exit 7 (no Pipeline Editor) falls back to our bridge ----------
+# ---------- Unity CLI: default compile backend; exit 7 or 12 (no Pipeline Editor) falls back to our bridge ----------
 
 @pytest.fixture
 def fake_cli(tmp_path):
@@ -231,8 +221,9 @@ def test_cli_level_error_without_compile_data(root, fake_cli):
     ]
 
 
-def test_cli_no_editor_falls_back_to_bridge(root, fake_cli, unity):
-    fake_cli(7, {"success": False, "data": None, "errors": [{"code": "COMMAND_FAILED", "message": "No Pipeline instance"}]})
+@pytest.mark.parametrize("exit_code", [7, 12])  # 7: EDITOR_NOT_RUNNING (seen); 12: EDITOR_UNREACHABLE (beta.15 docs)
+def test_cli_no_editor_falls_back_to_bridge(root, fake_cli, unity, exit_code):
+    fake_cli(exit_code, {"success": False, "data": None, "errors": [{"code": "EDITOR_NOT_RUNNING", "message": "No Pipeline instance"}]})
     unity([ERR])
     assert run_tool(root, "compile", {}).splitlines()[0] == "compile FAILED: 1 error(s), 0 warning(s)"
 

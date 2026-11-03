@@ -34,6 +34,7 @@ def test_write_read_list(root, yes):
 
 @pytest.mark.parametrize("name, args", [
     ("nope", {}),
+    (["read_file"], {}),
     ("read_file", "notadict"),
     ("read_file", {}),
     ("read_file", {"path": 1}),
@@ -41,6 +42,7 @@ def test_write_read_list(root, yes):
     ("read_file", {"path": "missing.txt"}),
     ("read_file", {"path": "../../etc/passwd"}),
     ("list_dir", {"path": "missing"}),
+    ("read_file", {"path": "a\0b"}),
 ])
 def test_errors_returned_not_raised(root, name, args):
     assert run_tool(root, name, args).startswith("error:")
