@@ -15,7 +15,9 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -23,6 +25,7 @@ using System.Threading;
 using UnityEditor;
 using UnityEditor.Compilation;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace MaybeSomeHarness.Bridge
 {
@@ -42,6 +45,21 @@ namespace MaybeSomeHarness.Bridge
         static readonly List<CompileMessage> CompileMessages = new List<CompileMessage>(); // main thread only
         static TcpListener listener;
 
+        // Screenshots. A Play-mode capture outlives the domain reload that entering Play mode triggers,
+        // so the pending request lives in SessionState and the result goes to ShotFile, like compile results.
+        const string ShotPng = "Temp/harness-screenshot.png";
+        const string ShotFile = "Temp/harness-screenshot.json";
+        const string PendingShotKey = "MaybeSomeHarness.PendingShot";
+        const int MaxShotWidth = 1920, MaxShotHeight = 1080;
+        const double EnterPlayTimeout = 10; // seconds without entering Play mode before giving up (compile errors etc.)
+        const int MaxHierarchyLines = 300;
+        const int MaxAssets = 100;
+
+        static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+
+        // Errors meant for the model, sent without the exception type name.
+        class BridgeException : Exception { public BridgeException(string m) : base(m) { } }
+
         static HarnessBridge()
         {
             // Asset import workers (separate headless processes) load Editor assemblies too.
@@ -52,6 +70,7 @@ namespace MaybeSomeHarness.Bridge
             CompilationPipeline.assemblyCompilationFinished += OnAssemblyCompiled;
             CompilationPipeline.compilationFinished += _ => WriteCompileResult();
             EditorApplication.update += DrainMainThreadQueue;
+            EditorApplication.update += TickPendingShot;
             AssemblyReloadEvents.beforeAssemblyReload += Stop;
             EditorApplication.quitting += Stop;
             Start();
@@ -124,6 +143,7 @@ namespace MaybeSomeHarness.Bridge
             MainThreadQueue.Enqueue(() =>
             {
                 try { reply = Dispatch(line); }
+                catch (BridgeException e) { reply = Error(e.Message); }
                 catch (Exception e) { reply = Error(e.GetType().Name + ": " + e.Message); }
                 finally { done.Set(); }
             });
@@ -169,6 +189,68 @@ namespace MaybeSomeHarness.Bridge
                     lock (Logs) entries = Logs.GetRange(Math.Max(0, Logs.Count - count), Math.Min(count, Logs.Count)).ToArray();
                     return Ok(JsonUtility.ToJson(new LogList { entries = entries }));
 
+                case "hierarchy":
+                    return Text(Hierarchy());
+
+                case "create_gameobject":
+                {
+                    RefuseInPlayMode();
+                    if (string.IsNullOrEmpty(req.name) || req.name.Contains("/"))
+                        throw new BridgeException("name must be non-empty and must not contain /");
+                    Transform parent = string.IsNullOrEmpty(req.parent) ? null : FindByPath(req.parent).transform;
+                    var go = new GameObject(req.name);
+                    go.transform.SetParent(parent, false);
+                    Undo.RegisterCreatedObjectUndo(go, "Harness: create " + req.name); // undo destroys it again
+                    return Text("created " + PathOf(go.transform));
+                }
+
+                case "add_component":
+                {
+                    RefuseInPlayMode();
+                    var go = FindByPath(req.path);
+                    var type = FindComponentType(req.component);
+                    if (Undo.AddComponent(go, type) == null)
+                        throw new BridgeException("Unity refused to add " + type.Name + " to " + req.path + " (already has one, or it conflicts with an existing component)");
+                    return Text("added " + type.Name + " to " + req.path);
+                }
+
+                case "set_property":
+                {
+                    RefuseInPlayMode();
+                    var comp = FindComponent(FindByPath(req.path), req.component);
+                    var so = new SerializedObject(comp);
+                    var prop = so.FindProperty(req.property ?? "");
+                    if (prop == null)
+                        throw new BridgeException(comp.GetType().Name + " has no property '" + req.property + "'. Its properties: " + string.Join(", ", VisibleProperties(so)));
+                    SetValue(prop, req.value ?? "");
+                    so.ApplyModifiedProperties(); // records Undo and marks the scene dirty
+                    return Text("set " + req.path + " " + comp.GetType().Name + "." + req.property + " = " + req.value);
+                }
+
+                case "find_assets":
+                {
+                    var paths = AssetDatabase.FindAssets(req.filter ?? "").Select(AssetDatabase.GUIDToAssetPath).Distinct().ToList();
+                    if (paths.Count == 0) return Text("(no assets match)");
+                    var shown = string.Join("\n", paths.Take(MaxAssets));
+                    return Text(paths.Count > MaxAssets ? shown + "\n[" + (paths.Count - MaxAssets) + " more; narrow the filter]" : shown);
+                }
+
+                case "screenshot":
+                {
+                    int w = req.width > 0 ? Math.Min(req.width, MaxShotWidth) : 640;
+                    int h = req.height > 0 ? Math.Min(req.height, MaxShotHeight) : 360;
+                    if (req.play_seconds <= 0)
+                        return Ok(JsonUtility.ToJson(new ShotResult { path = Capture(w, h), width = w, height = h }));
+                    if (EditorApplication.isPlaying)
+                        throw new BridgeException("Unity is already in Play mode; stop it first, or use play_seconds 0 to capture it as it is");
+                    SessionState.SetString(PendingShotKey, JsonUtility.ToJson(new PendingShot
+                    {
+                        seconds = req.play_seconds, width = w, height = h, requestedAt = EditorApplication.timeSinceStartup,
+                    }));
+                    EditorApplication.isPlaying = true; // enters on a later frame, usually through a domain reload
+                    return Ok("{}");
+                }
+
                 default:
                     return Error("unknown cmd: " + req.cmd);
             }
@@ -209,7 +291,217 @@ namespace MaybeSomeHarness.Bridge
             catch (Exception e) { Debug.LogError("[HarnessBridge] could not write compile result: " + e.Message); }
         }
 
+        // ---------- scene (main thread) ----------
+
+        static void RefuseInPlayMode()
+        {
+            if (EditorApplication.isPlayingOrWillChangePlaymode)
+                throw new BridgeException("Unity is in Play mode; scene changes made now are lost when it stops");
+        }
+
+        static IEnumerable<Transform> AllTransforms()
+        {
+            for (int i = 0; i < SceneManager.sceneCount; i++)
+            {
+                var scene = SceneManager.GetSceneAt(i);
+                if (!scene.isLoaded) continue;
+                foreach (var root in scene.GetRootGameObjects())
+                foreach (var t in root.GetComponentsInChildren<Transform>(true))
+                    yield return t;
+            }
+        }
+
+        static string PathOf(Transform t) => t.parent == null ? t.name : PathOf(t.parent) + "/" + t.name;
+
+        static GameObject FindByPath(string path)
+        {
+            var matches = AllTransforms().Where(t => PathOf(t) == path).ToList();
+            if (matches.Count == 0) throw new BridgeException("no GameObject at path '" + path + "' (paths come from list_hierarchy)");
+            if (matches.Count > 1) throw new BridgeException(matches.Count + " GameObjects have the path '" + path + "'; rename one so the path is unique");
+            return matches[0].gameObject;
+        }
+
+        static string Hierarchy()
+        {
+            var sb = new StringBuilder();
+            int lines = 0;
+            void Walk(Transform t, int depth)
+            {
+                if (lines++ == MaxHierarchyLines) sb.AppendLine("[stopped at " + MaxHierarchyLines + " GameObjects]");
+                if (lines > MaxHierarchyLines) return;
+                var comps = t.GetComponents<Component>().Select(c => c == null ? "Missing script" : c.GetType().Name);
+                sb.Append(' ', depth * 2).Append(t.name).Append(" [").Append(string.Join(", ", comps)).Append("] pos ")
+                  .Append(t.localPosition.ToString()).AppendLine(t.gameObject.activeSelf ? "" : " (inactive)");
+                foreach (Transform child in t) Walk(child, depth + 1);
+            }
+            for (int i = 0; i < SceneManager.sceneCount; i++)
+            {
+                var scene = SceneManager.GetSceneAt(i);
+                if (!scene.isLoaded) continue;
+                sb.AppendLine("scene " + (scene.name == "" ? "(untitled)" : scene.name) + (scene.isDirty ? " (unsaved changes)" : ""));
+                foreach (var root in scene.GetRootGameObjects()) Walk(root.transform, 1);
+            }
+            return sb.ToString().TrimEnd();
+        }
+
+        static Type FindComponentType(string name)
+        {
+            var all = TypeCache.GetTypesDerivedFrom<Component>().Where(t => !t.IsAbstract && !t.IsGenericType).ToList();
+            var found = all.Where(t => t.FullName == name).ToList();
+            if (found.Count == 0) found = all.Where(t => t.Name == name).ToList();
+            if (found.Count == 0) throw new BridgeException("unknown component type '" + name + "' (a script must compile before it can be added)");
+            if (found.Count > 1) throw new BridgeException("'" + name + "' is ambiguous; use the full name: " + string.Join(", ", found.Select(t => t.FullName)));
+            return found[0];
+        }
+
+        static Component FindComponent(GameObject go, string name)
+        {
+            var comps = go.GetComponents<Component>().Where(c => c != null && (c.GetType().Name == name || c.GetType().FullName == name)).ToList();
+            if (comps.Count == 0)
+                throw new BridgeException(go.name + " has no " + name + ". It has: " + string.Join(", ", go.GetComponents<Component>().Where(c => c != null).Select(c => c.GetType().Name)));
+            if (comps.Count > 1) throw new BridgeException(go.name + " has " + comps.Count + " " + name + " components; can't tell which one to set");
+            return comps[0];
+        }
+
+        static IEnumerable<string> VisibleProperties(SerializedObject so)
+        {
+            var it = so.GetIterator();
+            for (bool enter = true; it.NextVisible(enter); enter = false)
+                yield return it.propertyPath + " (" + it.propertyType + ")";
+        }
+
+        static void SetValue(SerializedProperty p, string v)
+        {
+            try
+            {
+                switch (p.propertyType)
+                {
+                    case SerializedPropertyType.Integer: p.longValue = long.Parse(v, Inv); break;
+                    case SerializedPropertyType.Float: p.doubleValue = double.Parse(v, Inv); break;
+                    case SerializedPropertyType.Boolean: p.boolValue = bool.Parse(v); break;
+                    case SerializedPropertyType.String: p.stringValue = v; break;
+                    case SerializedPropertyType.Enum:
+                        int idx = Array.IndexOf(p.enumNames, v);
+                        if (idx < 0) idx = Array.IndexOf(p.enumDisplayNames, v);
+                        if (idx < 0 && !int.TryParse(v, out idx))
+                            throw new BridgeException("'" + v + "' is not one of: " + string.Join(", ", p.enumNames));
+                        p.enumValueIndex = idx;
+                        break;
+                    case SerializedPropertyType.Color: p.colorValue = ParseColor(v); break;
+                    case SerializedPropertyType.Vector2: var f2 = Floats(v, 2); p.vector2Value = new Vector2(f2[0], f2[1]); break;
+                    case SerializedPropertyType.Vector3: var f3 = Floats(v, 3); p.vector3Value = new Vector3(f3[0], f3[1], f3[2]); break;
+                    case SerializedPropertyType.Vector4: var f4 = Floats(v, 4); p.vector4Value = new Vector4(f4[0], f4[1], f4[2], f4[3]); break;
+                    case SerializedPropertyType.Quaternion: var e = Floats(v, 3); p.quaternionValue = Quaternion.Euler(e[0], e[1], e[2]); break;
+                    case SerializedPropertyType.ObjectReference: SetReference(p, v); break;
+                    default: throw new BridgeException("can't set " + p.propertyType + " properties yet");
+                }
+            }
+            catch (FormatException) { throw new BridgeException("'" + v + "' is not a valid " + p.propertyType + " value"); }
+            catch (OverflowException) { throw new BridgeException("'" + v + "' is out of range for " + p.propertyType); }
+        }
+
+        static float[] Floats(string v, int n)
+        {
+            var parts = v.Trim('(', ')', ' ').Split(',');
+            if (parts.Length != n) throw new BridgeException("expected " + n + " comma-separated numbers, got '" + v + "'");
+            return parts.Select(s => float.Parse(s.Trim(), Inv)).ToArray();
+        }
+
+        static Color ParseColor(string v)
+        {
+            if (ColorUtility.TryParseHtmlString(v.Trim(), out var c)) return c; // "red", "#FF0000", "#FF000080"
+            var f = v.Split(',').Length == 3 ? Floats(v, 3).Append(1f).ToArray() : Floats(v, 4);
+            return new Color(f[0], f[1], f[2], f[3]);
+        }
+
+        // ponytail: asset references only (by path). Referencing scene objects needs a path lookup here too.
+        static void SetReference(SerializedProperty p, string v)
+        {
+            if (v == "" || v == "null") { p.objectReferenceValue = null; return; }
+            string type = p.type.StartsWith("PPtr<") ? p.type.Substring(5, p.type.Length - 6).TrimStart('$') : "";
+            var assets = AssetDatabase.LoadAllAssetsAtPath(v).Where(a => a != null).ToList();
+            if (assets.Count == 0) throw new BridgeException("no asset at '" + v + "' (find paths with find_assets)");
+            var pick = assets.FirstOrDefault(a => a.GetType().Name == type) ?? AssetDatabase.LoadMainAssetAtPath(v);
+            p.objectReferenceValue = pick;
+            if (p.objectReferenceValue != pick) // Unity silently nulls a reference of the wrong type
+                throw new BridgeException(p.propertyPath + " needs a " + type + "; '" + v + "' contains: " + string.Join(", ", assets.Select(a => a.GetType().Name).Distinct()));
+        }
+
+        // ---------- screenshots (main thread) ----------
+
+        // ponytail: Camera.Render into a RenderTexture, so no Game view is needed. If URP renders it blank, use RenderPipeline.SubmitRenderRequest.
+        static string Capture(int w, int h)
+        {
+            var cam = Camera.main != null ? Camera.main : Camera.allCamerasCount > 0 ? Camera.allCameras[0] : null;
+            if (cam == null) throw new BridgeException("no enabled camera in the scene to take a screenshot with");
+            var rt = RenderTexture.GetTemporary(w, h, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
+            var prevTarget = cam.targetTexture;
+            var prevActive = RenderTexture.active;
+            try
+            {
+                cam.targetTexture = rt;
+                cam.Render();
+                RenderTexture.active = rt;
+                var tex = new Texture2D(w, h, TextureFormat.RGB24, false);
+                tex.ReadPixels(new Rect(0, 0, w, h), 0, 0);
+                tex.Apply();
+                Directory.CreateDirectory("Temp");
+                File.WriteAllBytes(ShotPng, tex.EncodeToPNG());
+                UnityEngine.Object.DestroyImmediate(tex);
+            }
+            finally
+            {
+                cam.targetTexture = prevTarget;
+                RenderTexture.active = prevActive;
+                RenderTexture.ReleaseTemporary(rt);
+            }
+            return ShotPng;
+        }
+
+        // Runs every editor frame; does nothing unless a Play-mode screenshot is pending.
+        static void TickPendingShot()
+        {
+            string json = SessionState.GetString(PendingShotKey, "");
+            if (json == "") return;
+            var shot = JsonUtility.FromJson<PendingShot>(json);
+            double now = EditorApplication.timeSinceStartup;
+            if (!EditorApplication.isPlaying)
+            {
+                if (!EditorApplication.isPlayingOrWillChangePlaymode && now - shot.requestedAt > EnterPlayTimeout)
+                    FinishShot(shot, null, "Unity did not enter Play mode (fix compile errors first; see console)");
+                return;
+            }
+            if (shot.playStartedAt == 0)
+            {
+                shot.playStartedAt = now;
+                SessionState.SetString(PendingShotKey, JsonUtility.ToJson(shot));
+                return;
+            }
+            if (now - shot.playStartedAt < shot.seconds) return;
+            string path = null, error = null;
+            try { path = Capture(shot.width, shot.height); }
+            catch (Exception e) { error = e.Message; }
+            FinishShot(shot, path, error);
+            EditorApplication.isPlaying = false; // exiting reloads the domain again; the client waits for the bridge
+        }
+
+        static void FinishShot(PendingShot shot, string path, string error)
+        {
+            SessionState.EraseString(PendingShotKey);
+            LogEntry[] logs; // the exit reload clears the log buffer, so hand over what this Play session logged
+            lock (Logs) logs = Logs.Skip(Math.Max(0, Logs.Count - DefaultLogCount)).ToArray();
+            var result = new ShotResult
+            {
+                finishedAtTicks = DateTime.UtcNow.Ticks, path = path, width = shot.width, height = shot.height,
+                error = error, logs = logs,
+            };
+            try { File.WriteAllText(ShotFile, JsonUtility.ToJson(result)); }
+            catch (Exception e) { Debug.LogError("[HarnessBridge] could not write screenshot result: " + e.Message); }
+        }
+
         // ---------- helpers ----------
+
+        static string Text(string text) => Ok(JsonUtility.ToJson(new TextReply { text = text }));
 
         static string Ok(string dataJson) => "{\"ok\":true,\"data\":" + dataJson + "}";
 
@@ -224,7 +516,15 @@ namespace MaybeSomeHarness.Bridge
 
         // ---------- JSON shapes (JsonUtility needs [Serializable] classes with public fields) ----------
 
-        [Serializable] class Request { public string cmd; public int count; }
+        [Serializable] class Request
+        {
+            public string cmd; public int count;
+            public string name, parent, path, component, property, value, filter;
+            public int play_seconds, width, height;
+        }
+        [Serializable] class TextReply { public string text; }
+        [Serializable] class PendingShot { public int seconds, width, height; public double requestedAt, playStartedAt; }
+        [Serializable] class ShotResult { public long finishedAtTicks; public string path, error; public int width, height; public LogEntry[] logs; }
         [Serializable] class ErrorReply { public bool ok; public string error; }
         [Serializable] class PortInfo { public int port; public int pid; }
         [Serializable] class PingInfo { public string unityVersion; public string projectPath; public bool isCompiling; public bool isPlaying; }
