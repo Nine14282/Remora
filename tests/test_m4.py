@@ -29,6 +29,7 @@ class FakeSceneUnity(FakeUnity):
         self.objects = {"Main Camera": ["Transform", "Camera"]}
         self.requests = []
         self.shot_error = None
+        self.scene_path = ""
         self.play_logs = []
         super().__init__(root, reload_seconds=0.3)
 
@@ -49,6 +50,18 @@ class FakeSceneUnity(FakeUnity):
             return text(f"added {req['component']} to {req['path']}")
         if cmd == "set_property":
             return text(f"set {req['path']} {req['component']}.{req['property']} = {req['value']}")
+        if cmd == "delete_gameobject":
+            if req["path"] not in self.objects:
+                return {"ok": False, "error": f"no GameObject at path '{req['path']}' (paths come from list_hierarchy)"}
+            gone = [p for p in self.objects if p == req["path"] or p.startswith(req["path"] + "/")]
+            for p in gone:
+                del self.objects[p]
+            return text(f"deleted {req['path']}" + (f" and its {len(gone) - 1} child object(s)" if len(gone) > 1 else ""))
+        if cmd == "save_scene":
+            if not (req["path"] or self.scene_path):
+                return {"ok": False, "error": "the scene is untitled: pass a path, e.g. Assets/Scenes/Main.unity"}
+            self.scene_path = req["path"] or self.scene_path
+            return text(f"saved {self.scene_path}")
         if cmd == "find_assets":
             return text("Packages/com.unity.2d.sprite/Square.png")
         if cmd == "screenshot":
@@ -91,7 +104,20 @@ def test_scene_round_trip(root, scene, yes):
                                  "property": "m_Color", "value": "red"}
 
 
+def test_delete_and_save_scene_round_trip(root, scene, yes):
+    run_tool(root, "create_gameobject", {"name": "Enemy", "parent": ""}, approve=yes)
+    run_tool(root, "create_gameobject", {"name": "Gun", "parent": "Enemy"}, approve=yes)
+    assert run_tool(root, "delete_gameobject", {"path": "Enemy"}, approve=yes) == "deleted Enemy and its 1 child object(s)"
+    assert "Enemy" not in run_tool(root, "list_hierarchy", {})
+    assert run_tool(root, "delete_gameobject", {"path": "Enemy"}, approve=yes).startswith("error: Unity: no GameObject")
+    assert "untitled" in run_tool(root, "save_scene", {"path": ""}, approve=yes)
+    assert run_tool(root, "save_scene", {"path": "Assets/Scenes/Main.unity"}, approve=yes) == "saved Assets/Scenes/Main.unity"
+    assert run_tool(root, "save_scene", {"path": ""}, approve=yes) == "saved Assets/Scenes/Main.unity"  # now it has a path
+
+
 def test_scene_changes_need_approval_reads_do_not(root, scene):
+    assert run_tool(root, "delete_gameobject", {"path": "Main Camera"}).startswith("denied by user")
+    assert run_tool(root, "save_scene", {"path": ""}).startswith("denied by user")
     assert run_tool(root, "create_gameobject", {"name": "X", "parent": ""}).startswith("denied by user")
     assert run_tool(root, "set_property", {"path": "a", "component": "b", "property": "c", "value": "1"}
                     ).startswith("denied by user")

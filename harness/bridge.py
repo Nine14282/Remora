@@ -192,6 +192,14 @@ def set_property(root: Path, path: str, component: str, property: str, value: st
     return _text(root, "set_property", path=path, component=component, property=property, value=value)
 
 
+def delete_gameobject(root: Path, path: str) -> str:
+    return _text(root, "delete_gameobject", path=path)
+
+
+def save_scene(root: Path, path: str) -> str:
+    return _text(root, "save_scene", path=path)
+
+
 def find_assets(root: Path, filter: str) -> str:
     return _text(root, "find_assets", filter=filter)
 

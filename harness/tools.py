@@ -155,8 +155,8 @@ TOOLS = {
     "console": (bridge.read_console, {}, False,
                 f"Last {bridge.CONSOLE_COUNT} Unity console entries (since the last script reload)."),
     "list_hierarchy": (bridge.list_hierarchy, {}, False,
-                       "List the open scene: one GameObject per line, indented by depth, with its components and local "
-                       "position. A GameObject's path is its parents' names and its own name joined by / (e.g. Player/Body)."),
+                       "List the open scene: one GameObject per line, indented by depth, with its components, local "
+                       "position, and tag/layer when they aren't the defaults. A GameObject's path is its parents' names and its own name joined by / (e.g. Player/Body)."),
     "find_assets": (bridge.find_assets, {"filter": str}, False,
                     "Find assets with Unity's search syntax, e.g. \"Square t:Sprite\" or \"t:Prefab Enemy\". Returns asset "
                     "paths (Packages/ included) to use as set_property values."),
@@ -167,8 +167,16 @@ TOOLS = {
     "set_property": (bridge.set_property, {"path": str, "component": str, "property": str, "value": str}, True,
                      "Set a serialized property. property is the serialized name, e.g. Transform: m_LocalPosition, m_LocalScale, "
                      "m_LocalRotation (euler x,y,z); SpriteRenderer: m_Sprite, m_Color. A wrong name returns the valid ones. "
+                     "Use component \"GameObject\" for the object itself: m_Name, m_TagString (e.g. \"Player\"; must be an existing tag), "
+                     "m_Layer (number or layer name), m_IsActive (true/false). "
                      "value is always a string: \"5\", \"1.5\", \"true\", \"x,y,z\", a color (\"red\", \"#FF0000\" or \"r,g,b,a\" in 0-1), "
-                     "an enum name, or an asset path from find_assets for a reference."),
+                     "an enum name, an asset path from find_assets for a reference, or \"scene:<GameObject path>\" to reference an "
+                     "object in the open scene (a Transform, GameObject or component field)."),
+    "delete_gameobject": (bridge.delete_gameobject, {"path": str}, True,
+                          "Delete a GameObject and its children from the open scene (undoable in the Editor)."),
+    "save_scene": (bridge.save_scene, {"path": str}, True,
+                   "Save the open scene. path \"\" saves it where it already is; an untitled scene needs a path under Assets/ "
+                   "ending in .unity (e.g. Assets/Scenes/Main.unity). Won't overwrite a different scene."),
     "screenshot": (bridge.screenshot, {"play_seconds": int}, False,
                    "Render the main camera and show you the image. play_seconds 0: the scene as it is now. "
                    f"1-{bridge.MAX_PLAY_SECONDS}: enter Play mode, wait that long, capture, leave Play mode "
