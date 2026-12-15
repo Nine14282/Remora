@@ -56,5 +56,7 @@ def test_welcome(root, monkeypatch):
         ui.welcome(root)
         return ui.console.export_text()
     wide, narrow = welcome_text(140), welcome_text(30)  # 140: the long tmp path must not wrap
-    assert "██" in wide and str(root.resolve()) in wide
+    assert "██" in wide and str(root.resolve()) in wide and "no AGENTS.md" in wide
     assert "██" not in narrow and "Unity 2D agent harness" in narrow
+    (root / "AGENTS.md").write_text("- rule\n")
+    assert "no AGENTS.md" not in welcome_text(140)

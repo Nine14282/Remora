@@ -7,7 +7,7 @@ from .model import ModelError
 
 
 def main():
-    p = argparse.ArgumentParser(prog="goong", description="Goong: Unity 2D agent harness")
+    p = argparse.ArgumentParser(prog="remora", description="Remora: Unity 2D agent harness")
     p.add_argument("task", nargs="?", help="run this one task and exit; omit to start the interactive UI")
     p.add_argument("--project", type=Path, default=Path("."), help="target project root")
     p.add_argument("--model", default="sonnet", choices=["haiku", "sonnet", "opus"])
