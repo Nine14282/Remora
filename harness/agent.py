@@ -6,7 +6,7 @@ from pathlib import Path
 
 from . import bridge
 from .model import call_claude
-from .tools import run_tool, tool_docs
+from .tools import AGENTS_FILE, run_tool, tool_docs
 
 SYSTEM = """You are a coding agent working inside a Unity 2D project. The user gives a task; you complete it by requesting actions from the harness that runs you.
 
@@ -30,6 +30,10 @@ Rules:
 - If a tool returns "error: ...", fix the call or choose another approach.
 - Actions marked [needs user approval] may come back "denied by user". Never retry the same action unchanged.
   If the user gave feedback, follow it. If not, try another approach or stop with a final action explaining why.
+- When this prompt ends with project rules from {agents}, follow them.
+- Earlier tasks from this session may be listed before the current task. If the current task corrects the same kind of
+  thing (a format, type, naming, layout, style) that an earlier task already corrected, the user has now asked twice:
+  call remember with one short, general rule saying what the user wants, so it never needs a third correction. Then do the fix.
 """
 
 APPROVAL_PREVIEW_LINES = 40
@@ -44,6 +48,9 @@ MAX_TRANSCRIPT_CHARS = 60_000  # ~15k tokens; past this the oldest turns become 
 MAX_NOTES = 60
 NOTE_ARG_CHARS = 50
 NOTE_CHARS = 240
+MAX_AGENTS_CHARS = 20_000  # AGENTS.md goes into the system prompt on every call
+MAX_HISTORY = 10  # earlier session tasks shown before the current one
+HISTORY_CHARS = 300  # each earlier task and its result are cut to this
 MAX_FIX_ATTEMPTS = 3  # failed auto-compiles in a row allowed after the first one, before the run stops
 # `usage` keys from `claude -p --output-format json`, summed over the run
 USAGE_KEYS = {"input_tokens": "input", "cache_creation_input_tokens": "cache write",
@@ -147,6 +154,25 @@ def render(transcript: list[dict]) -> str:
     return text
 
 
+def project_rules(root: Path) -> str:
+    """AGENTS.md as a system-prompt section, or "" when the project has none. Re-read every run, so rules the model
+    remembers apply from the next task on."""
+    f = root / AGENTS_FILE
+    if not f.is_file():
+        return ""
+    text = f.read_text(encoding="utf-8", errors="replace").strip()
+    return f"\nProject rules ({AGENTS_FILE}):\n{cut(text, MAX_AGENTS_CHARS)}\n" if text else ""
+
+
+def with_history(task: str, history) -> str:
+    """Put the session's earlier (task, result) pairs before the task, so the model can tell a repeated correction."""
+    if not history:
+        return task
+    shown = list(history)[-MAX_HISTORY:]
+    lines = [f"{i}. task: {cut(t, HISTORY_CHARS)}\n   result: {cut(r, HISTORY_CHARS)}" for i, (t, r) in enumerate(shown, 1)]
+    return "Earlier tasks in this session, oldest first:\n" + "\n".join(lines) + f"\n\nCurrent task: {task}"
+
+
 def pick_model(model: str, fast_model: str | None, turn: int, last_result: str) -> str:
     """With a fast model set it handles routine turns; the main model takes the first turn and the turn after a
     failure (error, denial, failed compile), when the next step needs the most thought."""
@@ -158,10 +184,11 @@ def pick_model(model: str, fast_model: str | None, turn: int, last_result: str) 
 
 
 def run(task: str, root: Path, model: str = "sonnet", max_turns: int = 40, call=call_claude, approve=ask_user,
-        compiler=bridge.compile_scripts, fast_model: str | None = None) -> str:
+        compiler=bridge.compile_scripts, fast_model: str | None = None, history=()) -> str:
+    """history: this session's earlier (task, final text) pairs; the UI passes them, one-shot runs have none."""
     root = root.resolve()
     auto_compile, failed_compiles = True, 0
-    system = SYSTEM.format(tools=tool_docs())
+    system = SYSTEM.format(tools=tool_docs(), agents=AGENTS_FILE) + project_rules(root)
     log_dir = root / ".harness" / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / f"{time.strftime('%Y%m%d-%H%M%S')}.jsonl"
@@ -170,7 +197,7 @@ def run(task: str, root: Path, model: str = "sonnet", max_turns: int = 40, call=
         with log_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(event) + "\n")
 
-    transcript = [{"role": "user", "content": task}]
+    transcript = [{"role": "user", "content": with_history(task, history)}]
     log(type="task", task=task, model=model, fast_model=fast_model)
     totals, calls = dict.fromkeys(USAGE_KEYS, 0), 0
     try:

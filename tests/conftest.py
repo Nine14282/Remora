@@ -31,18 +31,19 @@ def yes():
 @pytest.fixture
 def fake_model():
     """Factory for a fake `call_claude`: returns the given actions in order and records every prompt
-    (and, in call.images / call.models, the image paths and the model used for each one)."""
+    (and, in call.images / call.models / call.systems, the image paths, model and system prompt of each one)."""
 
     def make(actions, usage=None):
         prompts = []
 
         def call(prompt, system, model, cwd, images=()):
             prompts.append(prompt)
+            call.systems.append(system)
             call.images.append(list(images))
             call.models.append(model)
             return actions[len(prompts) - 1], dict(usage or {})
 
-        call.images, call.models = [], []
+        call.images, call.models, call.systems = [], [], []
         return call, prompts
 
     return make

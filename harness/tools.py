@@ -58,6 +58,35 @@ def write_file(root: Path, path: str, content: str) -> str:
     return f"wrote {len(content)} chars to {path}"
 
 
+AGENTS_FILE = "AGENTS.md"  # project rules: loaded into the system prompt every run, and where remember() writes
+LEARNED_HEADING = "## Learned from corrections"
+
+
+def remember(root: Path, rule: str) -> str:
+    """Append one rule as a bullet at the end of the LEARNED_HEADING section of AGENTS.md (section created if missing)."""
+    rule = " ".join(rule.split())
+    if not rule:
+        raise ToolError("rule is empty")
+    f = safe_path(root, AGENTS_FILE)
+    # ponytail: rewrites with \n line endings; keep \r\n if a CRLF AGENTS.md shows up
+    lines = f.read_text(encoding="utf-8").splitlines() if f.is_file() else []
+    line = f"- {rule}"
+    if line in lines:
+        return f"already in {AGENTS_FILE}: {rule}"
+    if LEARNED_HEADING in lines:
+        head = lines.index(LEARNED_HEADING)
+        i = head + 1
+        while i < len(lines) and not lines[i].startswith("#"):
+            i += 1
+        while i - 1 > head and not lines[i - 1].strip():  # before the blank lines that end the section
+            i -= 1
+        lines.insert(i, line)
+    else:
+        lines += ([""] if lines and lines[-1].strip() else []) + [LEARNED_HEADING, "", line]
+    f.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return f"remembered in {AGENTS_FILE}: {rule}"
+
+
 def list_dir(root: Path, path: str) -> str:
     d = safe_path(root, path)
     if not d.is_dir():
@@ -150,6 +179,9 @@ TOOLS = {
              "Replace the exact text old with new in a file. old must appear exactly once."),
     "bash": (bash, {"command": str}, True,
              f"Run a shell command in the project root (non-interactive, {BASH_TIMEOUT}s timeout). Returns exit code + output."),
+    "remember": (remember, {"rule": str}, True,
+                 f"Save one short rule about what the user wants to {AGENTS_FILE}, under \"{LEARNED_HEADING[3:]}\". "
+                 "Every later task starts with it."),
     "compile": (bridge.compile_scripts, {}, False,
                 "Make the open Unity Editor import changes and recompile scripts. Returns compiler errors/warnings."),
     "console": (bridge.read_console, {}, False,
